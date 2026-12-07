@@ -1,5 +1,8 @@
 #[cfg(windows)]
 fn build_windows() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
     let file = "src/platform/windows.cc";
     let file2 = "src/platform/windows_delete_test_cert.cc";
     let mut build = cc::Build::new();
