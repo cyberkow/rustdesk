@@ -1525,13 +1525,37 @@ impl<T: InvokeUiSession> Remote<T> {
             return;
         }
         let lc = self.handler.lc.read().unwrap();
-        if lc.version >= hbb_common::get_version_number("1.2.4")
-            && lc.get_toggle_option("privacy-mode")
+        let mut requested = lc.get_toggle_option("privacy-mode");
+        let mut explicit_auto = false;
+        if cfg!(target_os = "android")
+            && matches!(self.peer_info.platform.as_str(), crate::common::PLATFORM_WINDOWS | crate::common::PLATFORM_MACOS)
         {
+            match lc.get_option("android-auto-privacy").as_str() {
+                "Y" => {
+                    requested = true;
+                    explicit_auto = true;
+                }
+                "N" => requested = false,
+                _ => {}
+            }
+        }
+        if explicit_auto && (!lc.is_privacy_mode_supported()
+            || lc.get_toggle_option("view-only")
+            || lc.version < hbb_common::get_version_number("1.2.4"))
+        {
+            drop(lc);
+            self.handler.msgbox("custom-error", "Privacy mode", "Unsupported", "");
+            return;
+        }
+        if lc.version >= hbb_common::get_version_number("1.2.4") && requested {
             let impl_key = lc.get_option("privacy-mode-impl-key");
             if impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
                 && !self.peer_info.is_support_virtual_display()
             {
+                if explicit_auto {
+                    drop(lc);
+                    self.handler.msgbox("custom-error", "Privacy mode", "Unsupported", "");
+                }
                 return;
             }
             let mut misc = Misc::new();
@@ -1542,6 +1566,13 @@ impl<T: InvokeUiSession> Remote<T> {
             });
             let mut msg_out = Message::new();
             msg_out.set_misc(misc);
+            drop(lc);
+            if explicit_auto {
+                if peer.send(&msg_out).await.is_err() {
+                    self.handler.msgbox("custom-error", "Privacy mode", "Failed", "");
+                }
+                return;
+            }
             allow_err!(peer.send(&msg_out).await);
         }
     }

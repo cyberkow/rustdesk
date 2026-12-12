@@ -1380,6 +1380,32 @@ void showOptions(
     }
   }
 
+  if (isAndroid &&
+      (pi.platform == kPeerPlatformWindows || pi.platform == kPeerPlatformMacOS)) {
+    final sid = gFFI.sessionId;
+    const key = 'android-auto-privacy';
+    final saved = await bind.sessionGetPeerOption(sessionId: sid, name: key);
+    if (!context.mounted || sid != gFFI.sessionId) return;
+    final enabled = saved == 'Y' ||
+        (saved.isEmpty &&
+            bind.sessionGetToggleOptionSync(sessionId: sid, arg: 'privacy-mode'));
+    if (enabled ||
+        (privacyModeList.isNotEmpty &&
+            !gFFI.ffiModel.viewOnly &&
+            gFFI.ffiModel.permissions['privacy_mode'] != false)) {
+      displayToggles.add(TToggleMenu(
+          value: enabled,
+          child: Text(Localizations.localeOf(context).languageCode == 'zh'
+              ? '下次连接此设备时自动请求隐私模式'
+              : 'Request privacy mode on future connections to this device'),
+          onChanged: (value) {
+            if (value == null) return;
+            bind.sessionPeerOption(
+                sessionId: sid, name: key, value: value ? 'Y' : 'N');
+          }));
+    }
+  }
+
   dialogManager.show((setState, close, context) {
     var viewStyle =
         (viewStyleRadios.isNotEmpty ? viewStyleRadios[0].groupValue : '').obs;
