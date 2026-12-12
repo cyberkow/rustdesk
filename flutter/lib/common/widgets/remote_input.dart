@@ -632,7 +632,18 @@ class _RawTouchGestureDetectorRegionState
   }
 
   makeGestures(BuildContext context) {
+    final contextTap = isAndroid && !ffiModel.isPeerMobile;
     return <Type, GestureRecognizerFactory>{
+      if (contextTap)
+        RemoteContextTap: GestureRecognizerFactoryWithHandlers<RemoteContextTap>(
+            () => RemoteContextTap(), (instance) {
+          instance.onTap = () {
+            _lastTapDownDetails = null;
+            if (!isSpecialHoldDragActive && !ffiModel.viewOnly) {
+              inputModel.tap(MouseButtons.right);
+            }
+          };
+        }),
       // Official
 
       TapGestureRecognizer:
@@ -668,7 +679,7 @@ class _RawTouchGestureDetectorRegionState
                 ..onHoldDragUpdate = onHoldDragUpdate
                 ..onHoldDragCancel = onHoldDragCancel
                 ..onHoldDragEnd = onHoldDragEnd),
-      DoubleFinerTapGestureRecognizer:
+      if (!contextTap) DoubleFinerTapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(
               () => DoubleFinerTapGestureRecognizer(), (instance) {
         instance

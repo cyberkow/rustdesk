@@ -412,6 +412,61 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
   String get debugDescription => 'double tap';
 }
 
+/// Claim both taps before the single-tap recognizer processes the first up.
+class RemoteContextTap extends OneSequenceGestureRecognizer {
+  RemoteContextTap() : super(supportedDevices: {PointerDeviceKind.touch});
+  VoidCallback? onTap;
+  final _points = <int, Offset>{};
+  Duration _start = Duration.zero;
+  bool _claimed = false;
+  bool _cancelled = false;
+
+  @override
+  String get debugDescription => 'remote context tap';
+
+  @override
+  void addAllowedPointer(PointerDownEvent event) {
+    if (_points.isEmpty) _start = event.timeStamp;
+    super.addAllowedPointer(event);
+    _points[event.pointer] = event.position;
+    if (_claimed || _points.length > 2) _cancelled = true;
+  }
+
+  @override
+  void rejectGesture(int pointer) {
+    if (_points.remove(pointer) == null) return;
+    _cancelled = true;
+    stopTrackingPointer(pointer);
+  }
+
+  @override
+  void handleEvent(PointerEvent event) {
+    final origin = _points[event.pointer];
+    if (origin == null) return;
+    if (event is PointerCancelEvent ||
+        event.timeStamp - _start > kDoubleTapTimeout ||
+        (event.position - origin).distance > kTouchSlop) {
+      _cancelled = true;
+    }
+    if (event is! PointerUpEvent && event is! PointerCancelEvent) return;
+    if (!_claimed && !_cancelled && _points.length == 2) {
+      _claimed = true;
+      resolve(GestureDisposition.accepted);
+    }
+    final fire = _claimed && !_cancelled && _points.length == 1;
+    _points.remove(event.pointer);
+    stopTrackingPointer(event.pointer);
+    if (fire) onTap?.call();
+  }
+
+  @override
+  void didStopTrackingLastPointer(int pointer) {
+    _claimed = false;
+    _cancelled = false;
+    resolve(GestureDisposition.rejected);
+  }
+}
+
 class DoubleFinerTapGestureRecognizer extends GestureRecognizer {
   DoubleFinerTapGestureRecognizer({
     Object? debugOwner,
