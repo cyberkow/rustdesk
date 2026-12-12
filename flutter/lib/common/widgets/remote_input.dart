@@ -58,6 +58,8 @@ bool isSpecialHoldDragActive = false;
 // Cache the last focal point to calculate deltas in special hold-drag mode.
 Offset _lastSpecialHoldDragFocalPoint = Offset.zero;
 
+enum _TwoFingerGestureMode { undecided, scroll, zoom }
+
 class RawTouchGestureDetectorRegion extends StatefulWidget {
   final Widget child;
   final FFI ffi;
@@ -92,6 +94,11 @@ class _RawTouchGestureDetectorRegionState
   int _cacheLongPressPositionTs = 0;
   double _mouseScrollIntegral = 0; // mouse scroll speed controller
   double _scale = 1;
+  _TwoFingerGestureMode _twoFingerGestureMode = _TwoFingerGestureMode.undecided;
+  Offset _twoFingerStartFocalPoint = Offset.zero;
+  double _twoFingerStartScale = 1;
+  int _twoFingerUpdateCount = 0;
+  bool _twoFingerReady = false;
 
   // Workaround tap down event when two fingers are used to scale(mobile)
   TapDownDetails? _lastTapDownDetails;
@@ -286,9 +293,10 @@ class _RawTouchGestureDetectorRegionState
   }
 
   onLongPressMoveUpdate(LongPressMoveUpdateDetails d) async {
-    if (!ffiModel.isPeerMobile || isNotTouchBasedDevice()) {
+    if (isNotTouchBasedDevice()) {
       return;
     }
+    if (!ffiModel.isPeerMobile) return;
     if (handleTouch) {
       if (!ffi.cursorModel.isInRemoteRect(d.localPosition)) {
         return;
@@ -442,13 +450,32 @@ class _RawTouchGestureDetectorRegionState
   // or rejected by the gesture arena. Without this, the flag can remain
   // stuck in the "started" state and cause issues such as the Magic Mouse
   // double-click problem on iPad with magic mouse.
-  onOneFingerPanCancel() {
+  onOneFingerPanCancel() async {
     _touchModePanStarted = false;
+    if (isNotTouchBasedDevice()) {
+      return;
+    }
+    if (isDesktop || isWebDesktop) {
+      ffi.cursorModel.clearRemoteWindowCoords();
+    }
+    // A pointer-count transition (for example 1 -> 2 fingers) cancels the
+    // one-finger gesture. Release the remote button just like a normal end;
+    // otherwise the peer can remain in a permanent drag state.
+    if (handleTouch && !inputModel.relativeMouseMode.value) {
+      await inputModel.sendMouse('up', MouseButtons.left);
+    }
   }
 
   // scale + pan event
   onTwoFingerScaleStart(ScaleStartDetails d) {
     _lastTapDownDetails = null;
+    _twoFingerGestureMode = _TwoFingerGestureMode.undecided;
+    _twoFingerStartFocalPoint = d.focalPoint;
+    _twoFingerStartScale = 1;
+    _twoFingerUpdateCount = 0;
+    _twoFingerReady = false;
+    _scale = 1;
+    _mouseScrollIntegral = 0;
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -463,12 +490,75 @@ class _RawTouchGestureDetectorRegionState
       return;
     }
 
+    // Flutter's scale recognizer also emits updates for a single pointer.
+    // Never let those updates enter the two-finger scroll/zoom path.
+    if (d.pointerCount < 2) {
+      return;
+    }
+
+    // ScaleStart is normally fired when the first finger goes down. Capture
+    // the real baseline only after the second finger has joined.
+    if (!_twoFingerReady) {
+      _twoFingerReady = true;
+      _twoFingerGestureMode = _TwoFingerGestureMode.undecided;
+      _twoFingerStartFocalPoint = d.focalPoint;
+      _twoFingerStartScale = d.scale;
+      _twoFingerUpdateCount = 0;
+      _scale = d.scale;
+      _lastSpecialHoldDragFocalPoint = d.focalPoint;
+      return;
+    }
+
     // If in special drag mode, perform a pan instead of a scale.
     if (isSpecialHoldDragActive) {
       // Calculate delta manually to avoid the jumpy behavior.
       final delta = d.focalPoint - _lastSpecialHoldDragFocalPoint;
       _lastSpecialHoldDragFocalPoint = d.focalPoint;
       await ffi.cursorModel.updatePan(delta * 2.0, d.focalPoint, handleTouch);
+      return;
+    }
+
+    if (isAndroid && !ffi.ffiModel.isPeerAndroid) {
+      if (_twoFingerGestureMode == _TwoFingerGestureMode.undecided) {
+        _twoFingerUpdateCount++;
+        final movement = d.focalPoint - _twoFingerStartFocalPoint;
+        // Compare movement of the gesture centre with the change in finger
+        // spacing. Two fingers moving together should scroll even when their
+        // spacing changes slightly; a pinch should zoom only when spacing
+        // change clearly dominates centre movement.
+        final verticalTravel = movement.dy.abs();
+        final horizontalTravel = movement.dx.abs();
+        final centreTravel = movement.distance;
+        final relativeScale = d.scale / max(_twoFingerStartScale, 0.01);
+        final spanTravel = log(max(relativeScale, 0.01)).abs() * 120;
+
+        if (verticalTravel > 10 &&
+            verticalTravel > horizontalTravel * 1.25 &&
+            verticalTravel > spanTravel * 1.15) {
+          _twoFingerGestureMode = _TwoFingerGestureMode.scroll;
+          // Include the distance travelled while the gesture was being
+          // classified so the first scroll response does not feel delayed.
+          _scrollByDelta(movement.dy);
+          return;
+        } else if (_twoFingerUpdateCount >= 2 &&
+            spanTravel > 10 &&
+            spanTravel > centreTravel * 1.5) {
+          _twoFingerGestureMode = _TwoFingerGestureMode.zoom;
+        } else {
+          return;
+        }
+      }
+      if (_twoFingerGestureMode == _TwoFingerGestureMode.scroll) {
+        _scrollByDelta(d.focalPointDelta.dy);
+        return;
+      }
+
+      if (canvasLocked) return;
+
+      // On Android, two-finger zoom must not move the canvas. Canvas movement
+      // is deliberately reserved for the three-finger gesture.
+      ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
+      _scale = d.scale;
       return;
     }
 
@@ -490,12 +580,13 @@ class _RawTouchGestureDetectorRegionState
       // mobile
       ffi.canvasModel.updateScale(d.scale / _scale, d.focalPoint);
       _scale = d.scale;
-      ffi.canvasModel.panX(d.focalPointDelta.dx);
-      ffi.canvasModel.panY(d.focalPointDelta.dy);
     }
   }
 
   onTwoFingerScaleEnd(ScaleEndDetails d) async {
+    _twoFingerGestureMode = _TwoFingerGestureMode.undecided;
+    _twoFingerUpdateCount = 0;
+    _twoFingerReady = false;
     if (isNotTouchBasedDevice()) {
       return;
     }
@@ -517,22 +608,33 @@ class _RawTouchGestureDetectorRegionState
   }
 
   get onHoldDragCancel => null;
+
   get onThreeFingerVerticalDragUpdate => ffi.ffiModel.isPeerAndroid
       ? null
       : (d) {
-          _mouseScrollIntegral += d.delta.dy / 4;
-          if (_mouseScrollIntegral > 1) {
-            inputModel.scroll(1);
-            _mouseScrollIntegral = 0;
-          } else if (_mouseScrollIntegral < -1) {
-            inputModel.scroll(-1);
-            _mouseScrollIntegral = 0;
+          if (isAndroid) {
+            ffi.canvasModel.panX(d.delta.dx);
+            ffi.canvasModel.panY(d.delta.dy);
+          } else {
+            _scrollByDelta(d.delta.dy);
           }
         };
+
+  void _scrollByDelta(double deltaY) {
+    _mouseScrollIntegral += deltaY / 4;
+    if (_mouseScrollIntegral > 1) {
+      inputModel.scroll(1);
+      _mouseScrollIntegral = 0;
+    } else if (_mouseScrollIntegral < -1) {
+      inputModel.scroll(-1);
+      _mouseScrollIntegral = 0;
+    }
+  }
 
   makeGestures(BuildContext context) {
     return <Type, GestureRecognizerFactory>{
       // Official
+
       TapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
               () => TapGestureRecognizer(), (instance) {
